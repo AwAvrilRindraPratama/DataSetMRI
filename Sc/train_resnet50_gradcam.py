@@ -63,15 +63,17 @@ _DEFAULT_DATASET_CANDIDATES = [
     "/kaggle/working/DataSetMRI",
     "/kaggle/input/dataset-mri-tumor-otak-1600-umkt",
 ]
-DATASET_DIR = next(
-    (
-        p
-        for p in _DEFAULT_DATASET_CANDIDATES
-        if os.path.isdir(os.path.join(p, "Training"))
-        and os.path.isdir(os.path.join(p, "Testing"))
-    ),
-    r"D:\Metopen\dataset_1600",
-)
+def _auto_find_dataset_dir():
+    for p in _DEFAULT_DATASET_CANDIDATES:
+        if os.path.isdir(os.path.join(p, "Training")) and os.path.isdir(os.path.join(p, "Testing")):
+            return p
+    if os.path.isdir("/kaggle/input"):
+        for root, dirs, _ in os.walk("/kaggle/input"):
+            if "Training" in dirs and "Testing" in dirs:
+                return root
+    return r"D:\Metopen\dataset_1600"
+
+DATASET_DIR = _auto_find_dataset_dir()
 OUTPUT_DIR = os.path.join(os.getcwd(), "outputs_5fold")
 
 IMG_SIZE = (224, 224)
@@ -155,10 +157,29 @@ def build_tf_dataset(paths, labels, training=False):
 # ==============================================================================
 # 4. PERANCANGAN MODEL RESNET50 & PARTIAL FINE-TUNING (SUBBAB II.3.3 & KODE II.1)
 # ==============================================================================
-def build_resnet50_classifier():
+def resolve_imagenet_weights(dataset_dir=DATASET_DIR):
+    """Mendeteksi bobot ImageNet lokal (untuk lingkungan cloud offline seperti Kaggle) atau mengunduh otomatis."""
+    w_name = "resnet50_weights_tf_dim_ordering_tf_kernels_notop.h5"
+    candidates = [
+        os.path.join(dataset_dir, "Sc", w_name),
+        os.path.join(dataset_dir, w_name),
+        os.path.join(_SCRIPT_DIR, w_name),
+    ]
+    for c in candidates:
+        if os.path.isfile(c):
+            return c
+    if os.path.isdir("/kaggle/input"):
+        for root, _, files in os.walk("/kaggle/input"):
+            if w_name in files:
+                return os.path.join(root, w_name)
+    return "imagenet"
+
+
+def build_resnet50_classifier(dataset_dir=DATASET_DIR):
     """Membangun model fungsional ResNet50 (Full-Freeze / Warm-up)."""
+    weights_src = resolve_imagenet_weights(dataset_dir)
     base_model = ResNet50(
-        weights="imagenet", include_top=False, input_shape=INPUT_SHAPE
+        weights=weights_src, include_top=False, input_shape=INPUT_SHAPE
     )
     for layer in base_model.layers:
         layer.trainable = False
@@ -458,7 +479,7 @@ def run_experiment(
         train_ds = build_tf_dataset(train_paths, train_labels, training=True)
         test_ds = build_tf_dataset(test_paths, test_labels, training=False)
 
-        model = build_resnet50_classifier()
+        model = build_resnet50_classifier(dataset_dir)
 
         if scenario == "full_freeze":
             h1 = model.fit(

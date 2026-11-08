@@ -3,3 +3,5 @@ __pycache__/
 outputs_5fold/
 .DS_Store
 Thumbs.db
+
+*.h5
