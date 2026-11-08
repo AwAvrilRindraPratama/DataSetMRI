@@ -1,6 +1,6 @@
 """
 ================================================================================
-KODE PROGRAM PENELITIAN SKRIPSI (VERSI v1.0)
+KODE PROGRAM PENELITIAN SKRIPSI (VERSI v1.1 - SIAP EKSPERIMEN BAB IV)
 Judul   : Klasifikasi Multi-Kelas Tumor Otak Citra MRI Menggunakan ResNet50
           dengan Interpretasi Grad-CAM
 Peneliti: Aw. Avril Rindra Pratama (2311102441032)
@@ -10,11 +10,16 @@ Repo    : https://github.com/AwAvrilRindraPratama/DataSetMRI.git
 """
 
 import os
+import csv
 import json
+import time
+import shutil
 import random
 import argparse
 import numpy as np
 import cv2
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import tensorflow as tf
 from tensorflow.keras import layers, models, optimizers
@@ -47,13 +52,16 @@ def set_global_seed(seed=SEED):
 
 set_global_seed(SEED)
 
-# Deteksi otomatis lokasi folder dataset (mendukung eksekusi lokal, GitHub repo, & Colab)
+# Deteksi otomatis lokasi folder dataset (mendukung lokal, GitHub repo, Colab, & Kaggle)
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 _DEFAULT_DATASET_CANDIDATES = [
     os.path.join(_SCRIPT_DIR, "dataset_1600"),
     os.path.abspath(os.path.join(_SCRIPT_DIR, "..")),
     r"D:\Metopen\dataset_1600",
+    "/content/DataSetMRI",
     "/content/dataset_1600",
+    "/kaggle/working/DataSetMRI",
+    "/kaggle/input/dataset-mri-tumor-otak-1600-umkt",
 ]
 DATASET_DIR = next(
     (
@@ -64,7 +72,7 @@ DATASET_DIR = next(
     ),
     r"D:\Metopen\dataset_1600",
 )
-OUTPUT_DIR = os.path.join(_SCRIPT_DIR, "outputs_5fold")
+OUTPUT_DIR = os.path.join(os.getcwd(), "outputs_5fold")
 
 IMG_SIZE = (224, 224)
 INPUT_SHAPE = (224, 224, 3)
@@ -113,6 +121,8 @@ mild_augmentation = models.Sequential(
     ],
     name="mild_geometric_augmentation",
 )
+# Inisialisasi state variabel augmentasi di luar tf.data.Dataset.map (kompatibel Keras 3)
+_ = mild_augmentation(tf.zeros((1, 224, 224, 3)), training=False)
 
 
 def parse_and_preprocess(filepath, label, training=False):
@@ -197,15 +207,24 @@ def build_callbacks():
 # ==============================================================================
 # 5. EKSTRAKSI VISUALISASI GRAD-CAM (SUBBAB II.3.4 - PERSAMAAN 1 & 2)
 # ==============================================================================
-def extract_gradcam(img_preprocessed, model, target_layer=TARGET_LAYER, class_idx=None):
-    """Mengekstrak peta aktivasi Grad-CAM dari layer 'conv5_block3_out'."""
+def build_grad_model(model, target_layer=TARGET_LAYER):
+    """Membangun sub-model ekstraktor fitur konvolusi akhir & output prediksi sekali per fold."""
     conv_layer = model.get_layer(target_layer)
-    grad_model = models.Model(
-        inputs=model.inputs, outputs=[conv_layer.output, model.output]
-    )
+    return models.Model(inputs=model.inputs, outputs=[conv_layer.output, model.output])
 
+
+def extract_gradcam(
+    img_preprocessed, model, target_layer=TARGET_LAYER, class_idx=None, grad_model=None
+):
+    """Mengekstrak peta aktivasi Grad-CAM dari layer 'conv5_block3_out'."""
+    if grad_model is None:
+        grad_model = build_grad_model(model, target_layer=target_layer)
+
+    inp_tensor = tf.cast(img_preprocessed, tf.float32)
     with tf.GradientTape() as tape:
-        conv_outputs, predictions = grad_model(img_preprocessed, training=False)
+        conv_outputs, predictions = grad_model(inp_tensor, training=False)
+        if isinstance(predictions, (list, tuple)):
+            predictions = predictions[0]
         if class_idx is None:
             class_idx = int(tf.argmax(predictions[0]))
         target_score = predictions[:, class_idx]
@@ -244,9 +263,14 @@ def create_gradcam_overlay(rgb_img_224, heatmap_224, alpha=0.4):
 # 6. PENGUJIAN KUANTITATIF FAITHFULNESS XAI (SUBBAB II.3.5 - PERSAMAAN 9 & 10)
 # ==============================================================================
 def compute_xai_faithfulness_metrics(model, test_paths, target_layer=TARGET_LAYER):
-    """Menghitung Average Drop (%) dan Increase in Confidence (%) pada data uji."""
+    """Menghitung Average Drop (%) dan Increase in Confidence (%) pada 320 citra uji."""
+    grad_model = build_grad_model(model, target_layer=target_layer)
     drop_values = []
     confidence_increases = []
+
+    masked_inputs = []
+    pred_classes = []
+    y_nc_list = []
 
     for path in test_paths:
         img_bgr = cv2.imread(path)
@@ -259,16 +283,23 @@ def compute_xai_faithfulness_metrics(model, test_paths, target_layer=TARGET_LAYE
         # Skor keyakinan pada citra asli utuh (Y_n^c)
         inp_full = preprocess_input(np.expand_dims(img_float.copy(), axis=0))
         heatmap_224, pred_class, y_nc = extract_gradcam(
-            inp_full, model, target_layer=target_layer
+            inp_full, model, target_layer=target_layer, grad_model=grad_model
         )
 
         # Citra penjelasan termasker: E_n = I_n * L_GradCAM
         explanation_img = img_float * np.expand_dims(heatmap_224, axis=-1)
-        inp_masked = preprocess_input(np.expand_dims(explanation_img.copy(), axis=0))
+        inp_masked = preprocess_input(explanation_img.copy())
 
-        # Skor keyakinan pada citra termasker (O_n^c)
-        preds_masked = model(inp_masked, training=False).numpy()
-        o_nc = float(preds_masked[0, pred_class])
+        masked_inputs.append(inp_masked)
+        pred_classes.append(pred_class)
+        y_nc_list.append(y_nc)
+
+    # Inferensi batch untuk seluruh citra termasker (cepat & akurat)
+    masked_batch = np.array(masked_inputs, dtype=np.float32)
+    preds_masked_all = model.predict(masked_batch, batch_size=BATCH_SIZE, verbose=0)
+
+    for idx, (pred_class, y_nc) in enumerate(zip(pred_classes, y_nc_list)):
+        o_nc = float(preds_masked_all[idx, pred_class])
 
         # Persamaan (9): Average Drop (%)
         drop_n = max(0.0, y_nc - o_nc) / max(y_nc, 1e-8)
@@ -285,12 +316,63 @@ def compute_xai_faithfulness_metrics(model, test_paths, target_layer=TARGET_LAYE
 # ==============================================================================
 # 7. EKSEKUSI LINTAS-LIPATAN & VISUALISASI HASIL (SUBBAB II.3.5 & II.3.6)
 # ==============================================================================
+def merge_histories(h1, h2=None):
+    """Menggabungkan riwayat pelatihan Fase 1 (Warm-up) dan Fase 2 (Fine-Tuning)."""
+    merged = {}
+    for k, v in h1.history.items():
+        merged[k] = [float(x) for x in v]
+    if h2 is not None:
+        for k, v in h2.history.items():
+            if k in merged:
+                merged[k].extend([float(x) for x in v])
+            else:
+                merged[k] = [float(x) for x in v]
+    return merged
+
+
 def save_fold_visualizations(
-    fold_idx, scenario, test_labels, y_preds, y_probs, model, test_paths, output_dir
+    fold_idx,
+    scenario,
+    test_labels,
+    y_preds,
+    y_probs,
+    model,
+    test_paths,
+    history_dict,
+    output_dir,
 ):
-    """Menyimpan plot Confusion Matrix, Kurva ROC-AUC, dan Panel Grad-CAM."""
+    """Menyimpan Kurva Pelatihan, Confusion Matrix, Kurva ROC-AUC, dan Panel Grad-CAM."""
     os.makedirs(output_dir, exist_ok=True)
 
+    # 1. Plot Kurva Pelatihan (Loss & Accuracy)
+    epochs_range = range(1, len(history_dict.get("loss", [])) + 1)
+    if len(epochs_range) > 0:
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4.2))
+        ax1.plot(epochs_range, history_dict["accuracy"], "b-o", markersize=3, label="Train Accuracy")
+        ax1.plot(epochs_range, history_dict["val_accuracy"], "r-s", markersize=3, label="Val Accuracy")
+        if scenario == "partial_finetune" and len(epochs_range) > EPOCHS_WARMUP:
+            ax1.axvline(x=EPOCHS_WARMUP, color="green", linestyle="--", label="Mulai Fine-Tuning")
+        ax1.set_title(f"Kurva Akurasi - {scenario} (Fold {fold_idx})")
+        ax1.set_xlabel("Epoch")
+        ax1.set_ylabel("Accuracy")
+        ax1.legend(loc="lower right")
+        ax1.grid(True, alpha=0.3)
+
+        ax2.plot(epochs_range, history_dict["loss"], "b-o", markersize=3, label="Train Loss")
+        ax2.plot(epochs_range, history_dict["val_loss"], "r-s", markersize=3, label="Val Loss")
+        if scenario == "partial_finetune" and len(epochs_range) > EPOCHS_WARMUP:
+            ax2.axvline(x=EPOCHS_WARMUP, color="green", linestyle="--", label="Mulai Fine-Tuning")
+        ax2.set_title(f"Kurva Loss - {scenario} (Fold {fold_idx})")
+        ax2.set_xlabel("Epoch")
+        ax2.set_ylabel("Categorical Cross-Entropy Loss")
+        ax2.legend(loc="upper right")
+        ax2.grid(True, alpha=0.3)
+
+        plt.tight_layout()
+        plt.savefig(os.path.join(output_dir, f"learning_curve_{scenario}_fold{fold_idx}.png"), dpi=300)
+        plt.close()
+
+    # 2. Plot Confusion Matrix per Fold
     cm = confusion_matrix(test_labels, y_preds)
     fig, ax = plt.subplots(figsize=(6, 5))
     disp = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=CLASSES)
@@ -300,6 +382,7 @@ def save_fold_visualizations(
     plt.savefig(os.path.join(output_dir, f"cm_{scenario}_fold{fold_idx}.png"), dpi=300)
     plt.close()
 
+    # 3. Plot Kurva ROC One-vs-Rest
     y_onehot = tf.keras.utils.to_categorical(test_labels, num_classes=NUM_CLASSES)
     plt.figure(figsize=(6.5, 5))
     for i, cls_name in enumerate(CLASSES):
@@ -311,11 +394,14 @@ def save_fold_visualizations(
     plt.ylabel("True Positive Rate (Recall)")
     plt.title(f"Kurva ROC One-vs-Rest - {scenario} (Fold {fold_idx})")
     plt.legend(loc="lower right")
+    plt.grid(True, alpha=0.25)
     plt.tight_layout()
     plt.savefig(os.path.join(output_dir, f"roc_{scenario}_fold{fold_idx}.png"), dpi=300)
     plt.close()
 
-    fig, axes = plt.subplots(4, 3, figsize=(9, 11))
+    # 4. Panel Grad-CAM 4 Kelas
+    grad_model = build_grad_model(model, target_layer=TARGET_LAYER)
+    fig, axes = plt.subplots(4, 3, figsize=(9.5, 11.5))
     for cls_idx, cls_name in enumerate(CLASSES):
         cls_indices = np.where(test_labels == cls_idx)[0]
         sample_path = test_paths[cls_indices[0]]
@@ -326,7 +412,7 @@ def save_fold_visualizations(
             cv2.COLOR_BGR2RGB,
         )
         inp = preprocess_input(np.expand_dims(img_rgb.astype(np.float32).copy(), axis=0))
-        heatmap, pred_idx, conf = extract_gradcam(inp, model)
+        heatmap, pred_idx, conf = extract_gradcam(inp, model, grad_model=grad_model)
         overlay = create_gradcam_overlay(img_rgb, heatmap, alpha=0.4)
 
         axes[cls_idx, 0].imshow(img_rgb)
@@ -356,10 +442,12 @@ def run_experiment(
     filepaths, labels = collect_dataset(dataset_dir, CLASSES)
     skf = StratifiedKFold(n_splits=N_SPLITS, shuffle=True, random_state=SEED)
     fold_results = []
+    total_cm = np.zeros((NUM_CLASSES, NUM_CLASSES), dtype=np.int64)
 
     for fold_idx, (train_idx, test_idx) in enumerate(
         skf.split(filepaths, labels), start=1
     ):
+        t0 = time.time()
         print(
             f"\n==================== FOLD {fold_idx}/{N_SPLITS} [{scenario}] ===================="
         )
@@ -373,29 +461,31 @@ def run_experiment(
         model = build_resnet50_classifier()
 
         if scenario == "full_freeze":
-            model.fit(
+            h1 = model.fit(
                 train_ds,
                 validation_data=test_ds,
                 epochs=EPOCHS_FULL_FREEZE,
                 callbacks=build_callbacks(),
-                verbose=1,
+                verbose=2,
             )
+            history_dict = merge_histories(h1)
         elif scenario == "partial_finetune":
-            model.fit(
+            h1 = model.fit(
                 train_ds,
                 validation_data=test_ds,
                 epochs=EPOCHS_WARMUP,
                 callbacks=build_callbacks(),
-                verbose=1,
+                verbose=2,
             )
             model = unfreeze_conv5_block3(model)
-            model.fit(
+            h2 = model.fit(
                 train_ds,
                 validation_data=test_ds,
                 epochs=EPOCHS_FINETUNE,
                 callbacks=build_callbacks(),
-                verbose=1,
+                verbose=2,
             )
+            history_dict = merge_histories(h1, h2)
 
         # Evaluasi Klasifikasi (Persamaan 3 s.d. 6)
         y_probs = model.predict(test_ds, verbose=0)
@@ -406,9 +496,14 @@ def run_experiment(
         macro_p, macro_r, macro_f1, _ = precision_recall_fscore_support(
             test_labels, y_preds, average="macro", zero_division=0
         )
+        per_cls_p, per_cls_r, per_cls_f1, _ = precision_recall_fscore_support(
+            test_labels, y_preds, average=None, labels=range(NUM_CLASSES), zero_division=0
+        )
         macro_auc = roc_auc_score(
             y_onehot, y_probs, multi_class="ovr", average="macro"
         )
+        cm = confusion_matrix(test_labels, y_preds)
+        total_cm += cm
 
         # Evaluasi Faithfulness Grad-CAM (Persamaan 9 & 10)
         avg_drop, inc_conf = compute_xai_faithfulness_metrics(model, test_paths)
@@ -421,33 +516,61 @@ def run_experiment(
             y_probs,
             model,
             test_paths,
+            history_dict,
             output_dir,
+        )
+
+        elapsed = time.time() - t0
+        print(
+            f"[Fold {fold_idx} Selesai dalam {elapsed:.1f}s] "
+            f"Acc: {acc:.2f}% | Macro-F1: {macro_f1*100:.2f}% | "
+            f"ROC-AUC: {macro_auc*100:.2f}% | AvgDrop: {avg_drop:.2f}% | IncConf: {inc_conf:.2f}%"
         )
 
         fold_results.append(
             {
                 "fold": fold_idx,
                 "accuracy_pct": float(acc),
-                "macro_precision": float(macro_p),
-                "macro_recall": float(macro_r),
-                "macro_f1": float(macro_f1),
-                "roc_auc_ovr": float(macro_auc),
+                "macro_precision_pct": float(macro_p * 100.0),
+                "macro_recall_pct": float(macro_r * 100.0),
+                "macro_f1_pct": float(macro_f1 * 100.0),
+                "roc_auc_ovr_pct": float(macro_auc * 100.0),
                 "average_drop_pct": float(avg_drop),
                 "increase_in_confidence_pct": float(inc_conf),
+                "elapsed_seconds": float(elapsed),
+                "per_class": {
+                    CLASSES[i]: {
+                        "precision_pct": float(per_cls_p[i] * 100.0),
+                        "recall_pct": float(per_cls_r[i] * 100.0),
+                        "f1_pct": float(per_cls_f1[i] * 100.0),
+                    }
+                    for i in range(NUM_CLASSES)
+                },
+                "confusion_matrix": cm.tolist(),
+                "history": history_dict,
             }
         )
 
         # Bersihkan sesi graf di akhir setiap lipatan agar memori GPU tidak bocor
         tf.keras.backend.clear_session()
 
+    # Simpan Confusion Matrix Total Gabungan 5-Fold (1.600 citra uji kumulatif)
+    fig, ax = plt.subplots(figsize=(6.2, 5.2))
+    disp = ConfusionMatrixDisplay(confusion_matrix=total_cm, display_labels=CLASSES)
+    disp.plot(cmap="Blues", ax=ax, values_format="d", colorbar=False)
+    ax.set_title(f"Total Confusion Matrix 5-Fold (1.600 Citra) - {scenario}")
+    plt.tight_layout()
+    plt.savefig(os.path.join(output_dir, f"cm_total_5fold_{scenario}.png"), dpi=300)
+    plt.close()
+
     # Ringkasan Rata-rata & Simpangan Baku 5-Fold (Persamaan 7 & 8)
     aggregate = {}
     for metric_name in [
         "accuracy_pct",
-        "macro_precision",
-        "macro_recall",
-        "macro_f1",
-        "roc_auc_ovr",
+        "macro_precision_pct",
+        "macro_recall_pct",
+        "macro_f1_pct",
+        "roc_auc_ovr_pct",
         "average_drop_pct",
         "increase_in_confidence_pct",
     ]:
@@ -460,22 +583,89 @@ def run_experiment(
     report_path = os.path.join(output_dir, f"hasil_evaluasi_5fold_{scenario}.json")
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(
-            {"folds": fold_results, "aggregate_mean_std": aggregate}, f, indent=2
+            {
+                "scenario": scenario,
+                "folds": fold_results,
+                "total_confusion_matrix_5fold": total_cm.tolist(),
+                "aggregate_mean_std": aggregate,
+            },
+            f,
+            indent=2,
         )
 
-    return aggregate
+    return aggregate, fold_results
+
+
+def export_bab4_tables(res_freeze, folds_freeze, res_finetune, folds_finetune, output_dir):
+    """Menghasilkan Tabel Bab IV siap pakai dalam format Markdown (.md) dan CSV (.csv)."""
+    csv_path = os.path.join(output_dir, "Tabel_Rekapitulasi_Bab4_5Fold.csv")
+    md_path = os.path.join(output_dir, "Tabel_Rekapitulasi_Bab4_5Fold.md")
+
+    metric_labels = [
+        ("accuracy_pct", "Akurasi (%)"),
+        ("macro_precision_pct", "Presisi Makro (%)"),
+        ("macro_recall_pct", "Recall Makro (%)"),
+        ("macro_f1_pct", "Macro F1-Score (%)"),
+        ("roc_auc_ovr_pct", "ROC-AUC OvR (%)"),
+        ("average_drop_pct", "Average Drop (%) [Rendah = Baik]"),
+        ("increase_in_confidence_pct", "Increase in Confidence (%) [Tinggi = Baik]"),
+    ]
+
+    with open(csv_path, "w", newline="", encoding="utf-8") as cf:
+        writer = csv.writer(cf)
+        writer.writerow(["Metrik Evaluasi (5-Fold CV)", "Skenario 1: Full-Freeze (Mean ± Std)", "Skenario 2: Partial Fine-Tuning (Mean ± Std)", "Selisih (Delta)"])
+        for key, label in metric_labels:
+            m1, s1 = res_freeze[key]["mean"], res_freeze[key]["std"]
+            m2, s2 = res_finetune[key]["mean"], res_finetune[key]["std"]
+            delta = m2 - m1
+            writer.writerow([label, f"{m1:.2f} ± {s1:.2f}", f"{m2:.2f} ± {s2:.2f}", f"{delta:+.2f}"])
+
+    md_lines = [
+        "# Rekapitulasi Hasil Eksperimen Bab IV (Stratified 5-Fold CV)",
+        "",
+        "## 1. Tabel Perbandingan Utama: Skenario 1 (Full-Freeze) vs. Skenario 2 (Partial Fine-Tuning `conv5_block3`)",
+        "",
+        "| Metrik Evaluasi (5-Fold CV) | Skenario 1: Full-Freeze ($\\mu \\pm \\sigma$) | Skenario 2: Partial Fine-Tuning ($\\mu \\pm \\sigma$) | Selisih ($\\Delta$) |",
+        "|:--|--:|--:|--:|",
+    ]
+    for key, label in metric_labels:
+        m1, s1 = res_freeze[key]["mean"], res_freeze[key]["std"]
+        m2, s2 = res_finetune[key]["mean"], res_finetune[key]["std"]
+        delta = m2 - m1
+        md_lines.append(f"| {label} | {m1:.2f} ± {s1:.2f} | {m2:.2f} ± {s2:.2f} | {delta:+.2f} |")
+
+    for title_sc, folds_data in [
+        ("2. Rincian Per Lipatan — Skenario 1 (Full-Freeze)", folds_freeze),
+        ("3. Rincian Per Lipatan — Skenario 2 (Partial Fine-Tuning `conv5_block3`)", folds_finetune),
+    ]:
+        md_lines.extend([
+            "",
+            f"## {title_sc}",
+            "",
+            "| Fold | Akurasi (%) | Presisi (%) | Recall (%) | Macro-F1 (%) | ROC-AUC (%) | Average Drop (%) | Inc. Confidence (%) |",
+            "|:--:|--:|--:|--:|--:|--:|--:|--:|",
+        ])
+        for f in folds_data:
+            md_lines.append(
+                f"| Fold {f['fold']} | {f['accuracy_pct']:.2f} | {f['macro_precision_pct']:.2f} | "
+                f"{f['macro_recall_pct']:.2f} | {f['macro_f1_pct']:.2f} | {f['roc_auc_ovr_pct']:.2f} | "
+                f"{f['average_drop_pct']:.2f} | {f['increase_in_confidence_pct']:.2f} |"
+            )
+
+    with open(md_path, "w", encoding="utf-8") as mf:
+        mf.write("\n".join(md_lines) + "\n")
 
 
 def print_comparison_summary(res_freeze, res_finetune):
     """Mencetak tabel komparasi akhir (Mean +- Std) antara kedua skenario."""
-    print("\n" + "=" * 78)
-    print(f"{'METRIK EVALUASI (5-FOLD CV)':32s} | {'FULL-FREEZE':20s} | {'PARTIAL FINE-TUNE':20s}")
-    print("-" * 78)
+    print("\n" + "=" * 84)
+    print(f"{'METRIK EVALUASI (5-FOLD CV)':36s} | {'FULL-FREEZE':20s} | {'PARTIAL FINE-TUNE':20s}")
+    print("-" * 84)
     for k in res_freeze:
         m1, s1 = res_freeze[k]["mean"], res_freeze[k]["std"]
         m2, s2 = res_finetune[k]["mean"], res_finetune[k]["std"]
-        print(f"{k:32s} | {m1:8.4f} ± {s1:7.4f} | {m2:8.4f} ± {s2:7.4f}")
-    print("=" * 78)
+        print(f"{k:36s} | {m1:8.2f} ± {s1:6.2f}   | {m2:8.2f} ± {s2:6.2f}")
+    print("=" * 84)
 
 
 if __name__ == "__main__":
@@ -497,16 +687,23 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     paths, lbls = collect_dataset(args.dataset_dir, CLASSES)
-    print(f"Dataset siap: {len(paths)} citra ({len(CLASSES)} kelas seimbang).")
+    print(f"Dataset siap: {len(paths)} citra ({len(CLASSES)} kelas seimbang) dari {args.dataset_dir}")
+    print("GPU terdeteksi:", tf.config.list_physical_devices("GPU"))
 
-    hasil_freeze = run_experiment(
+    hasil_freeze, folds_freeze = run_experiment(
         scenario="full_freeze",
         dataset_dir=args.dataset_dir,
         output_dir=args.output_dir,
     )
-    hasil_finetune = run_experiment(
+    hasil_finetune, folds_finetune = run_experiment(
         scenario="partial_finetune",
         dataset_dir=args.dataset_dir,
         output_dir=args.output_dir,
     )
+    export_bab4_tables(hasil_freeze, folds_freeze, hasil_finetune, folds_finetune, args.output_dir)
     print_comparison_summary(hasil_freeze, hasil_finetune)
+
+    # Buat arsip ZIP seluruh hasil Bab IV
+    zip_base = os.path.join(os.path.dirname(os.path.abspath(args.output_dir)), "Hasil_Eksperimen_ResNet50_GradCAM_5Fold")
+    zip_file = shutil.make_archive(zip_base, "zip", args.output_dir)
+    print(f"\nSeluruh hasil eksperimen Bab IV tersimpan di: {zip_file}")
