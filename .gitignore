@@ -1,7 +1,7 @@
 __pycache__/
 *.pyc
 outputs_5fold/
+outputs_5fold_3partisi/
 .DS_Store
 Thumbs.db
-
 *.h5
