@@ -142,7 +142,11 @@ def collect_dataset(dataset_dir, classes, verify_md5=True):
     filepaths = np.array(filepaths)
     labels = np.array(labels, dtype=np.int32)
 
-    print("Distribusi Direktori Fisik Dataset:")
+    print(
+        "Distribusi Direktori Fisik Dataset (Visualisasi Proporsi 64%:16%:20%):\n"
+        "  (Catatan: Pada Stratified 5-Fold CV, seluruh 1.600 citra diputar bergilir 5 kali\n"
+        "   dengan tetap mempertahankan proporsi tepat 1.024 Latih : 256 Val : 320 Uji di tiap fold.)"
+    )
     for split_folder, cls_map in folder_counts.items():
         tot = sum(cls_map.values())
         detail = ", ".join(f"{c}={cls_map[c]}" for c in classes)
@@ -283,7 +287,7 @@ def build_callbacks():
 def build_grad_model(model, target_layer=TARGET_LAYER):
     """Membangun sub-model ekstraktor fitur konvolusi akhir & output prediksi sekali per fold."""
     conv_layer = model.get_layer(target_layer)
-    return models.Model(inputs=model.inputs, outputs=[conv_layer.output, model.output])
+    return models.Model(inputs=model.input, outputs=[conv_layer.output, model.output])
 
 
 def extract_gradcam(
